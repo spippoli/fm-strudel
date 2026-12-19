@@ -1,0 +1,151 @@
+diff --git a/firmware/src/editor.c b/firmware/src/editor.c
+index 5584a0c..a7b40a4 100644
+--- a/firmware/src/editor.c
++++ b/firmware/src/editor.c
+@@ -492,6 +492,7 @@ static void ed_handle(const uint8_t *f, uint32_t n)   /* f: the bytes between F0
+         ed_b(0x43); ed_b(1); ed_b(ML_N);   /* 1.5: MIDI LEARN's map (cmds 78, 79; editor_learn.c) */
+         ed_b(0x4B); ed_b(1); ed_b(NCOND);   /* 1.5.5: a step's condition (1..11) after its nudge */
+         ed_b(0x45); ed_b(1); ed_b(ED_PAL_N);   /* 1.6: CUSTOM, the user's palette: 5 colours (cmds 80, 81; editor_palette.c) */
++        ed_b(0x5A); ed_b(1); ed_b(3);      /* fast parameters: bit 0 TRACK_PARAM without a redraw, bit 1 NRPN (midi_control.c) */
+         break;
+     case ED_GET:
+     case ED_SET:
+@@ -852,7 +853,8 @@ static void ed_handle(const uint8_t *f, uint32_t n)   /* f: the bytes between F0
+                 t->p[a[1]] = (int16_t)enum_orig(d, clamp(ed_rv(a + 2), d->min, d->max));
+             (void)motion_capture(t, a[1], t->p[a[1]]);
+             ed_known(a[0], a[1]);
+-            ui.force = 1;
++            /* no ui.force: the page's parts follow the value by their own signatures, as they do a CC's. A whole
++             * redraw (about 87 ms) per write held the editor to 11 writes a second */
+         }
+         ed_b(a[0]);
+         ed_b(a[1]);
+diff --git a/firmware/src/midi_control.c b/firmware/src/midi_control.c
+index 2f586da..b952cb6 100644
+--- a/firmware/src/midi_control.c
++++ b/firmware/src/midi_control.c
+@@ -11,6 +11,7 @@ typedef struct {
+     uint8_t owned[NTRK];                    /* held/pedal notes per track, at most 128 per channel */
+     uint8_t ready, semis, cents;
+     uint8_t rpn_msb, rpn_lsb;
++    uint8_t nrpn_msb, nrpn_lsb;             /* NRPN 0:id = the track's parameter id; 127:127 none */
+ } midi_channel_t;
+ static midi_channel_t midi_ch[16];
+ /* Low bits: track + 1. High bit: key released, held by its channel's pedal. */
+@@ -24,7 +25,7 @@ static midi_channel_t *midi_channel(uint32_t ch)
+     midi_channel_t *c = &midi_ch[ch];
+     if (!c->ready) {
+         c->semis = 2;
+-        c->rpn_msb = c->rpn_lsb = 127;
++        c->rpn_msb = c->rpn_lsb = c->nrpn_msb = c->nrpn_lsb = 127;
+         c->ready = 1;
+     }
+     return c;
+@@ -239,6 +240,20 @@ static void midi_cc_set(track_t *t, uint32_t id, uint32_t value)
+     t->p[id] = (int16_t)v;
+     (void)motion_capture(t, id, (int16_t)v);
+ }
++/* NRPN 0:id, data entry MSB (CC6): parameter id of track t, its minimum + value, exactly (a CC's 0..127 is scaled
++ * over the range instead). In order with the notes, as any CC. What TRACK_PARAM refuses is refused here too */
++static void __attribute__((noinline)) midi_nrpn_set(track_t *t, uint32_t id, uint32_t value)
++{
++    const param_desc_t *d = param_desc_of(eng_idx(t->eng_req), id);
++    int32_t v = d->min + (int32_t)value;
++    if (d->max <= d->min || ((chain.running || chain.armed) && chain_owns(id)))
++        return;
++    v = enum_orig(d, v > d->max ? d->max : v);
++    if (t->p[id] == v)
++        return;
++    t->p[id] = (int16_t)v;
++    (void)motion_capture(t, id, (int16_t)v);
++}
+ /* MIDI LEARN (1.5, Discussion #170): up to ML_N CCs, each set to one parameter of one track, whatever channel it
+  * comes on (a channel ROUT ignores stays ignored) and whichever track that channel plays. Kept with the settings in
+  * the 32 bytes of favorites.factory[14] (no engine 14: favorites.c; all 0 in every older setting = nothing learned),
+@@ -334,7 +349,7 @@ static void midi_control(uint32_t ch, uint32_t cc, uint32_t value)
+     case 121:                                      /* Reset All Controllers, keep bend sensitivity */
+         c->bend = 0;
+         c->wheel = 0;
+-        c->rpn_msb = c->rpn_lsb = 127;
++        c->rpn_msb = c->rpn_lsb = c->nrpn_msb = c->nrpn_lsb = 127;
+         midi_expression_channel(ch);
+         midi_pedal_up(ch);
+         break;
+@@ -344,12 +359,25 @@ static void midi_control(uint32_t ch, uint32_t cc, uint32_t value)
+         else
+             midi_pedal_up(ch);
+         break;
+-    case 101: c->rpn_msb = (uint8_t)value; break;
+-    case 100: c->rpn_lsb = (uint8_t)value; break;
+-    case 99: case 98:                              /* NRPN selection cancels RPN data entry */
++    case 101: case 100:                            /* RPN selection cancels NRPN data entry, and the other way round */
++        c->nrpn_msb = c->nrpn_lsb = 127;
++        if (cc == 101u)
++            c->rpn_msb = (uint8_t)value;
++        else
++            c->rpn_lsb = (uint8_t)value;
++        break;
++    case 99: case 98:
+         c->rpn_msb = c->rpn_lsb = 127;
++        if (cc == 99u)
++            c->nrpn_msb = (uint8_t)value;
++        else
++            c->nrpn_lsb = (uint8_t)value;
+         break;
+     case 6: case 38:
++        if (cc == 6u && !c->nrpn_msb && c->nrpn_lsb < P_COUNT) {
++            midi_nrpn_set(midi_track(ch), c->nrpn_lsb, value);
++            break;
++        }
+         if (!c->rpn_msb && !c->rpn_lsb) {           /* RPN 0: +/-0..24 semitones, 0..99 cents */
+             if (cc == 6u)
+                 c->semis = (uint8_t)(value > 24u ? 24u : value);
+@@ -382,7 +410,7 @@ static void __attribute__((noinline)) midi_route_block(void)
+                 midi_release(ch, note);
+         c->pedal = c->wheel = 0;
+         c->bend = 0;
+-        c->rpn_msb = c->rpn_lsb = 127;
++        c->rpn_msb = c->rpn_lsb = c->nrpn_msb = c->nrpn_lsb = 127;
+     }
+ }
+ 
+diff --git a/tests/midi_control_test.c b/tests/midi_control_test.c
+index 4940ff8..58d8caf 100644
+--- a/tests/midi_control_test.c
++++ b/tests/midi_control_test.c
+@@ -984,9 +984,34 @@ static int pc_test(void)
+     bad += check("  MIDI LEARN waiting: a PC is not taken for a CC, it loads", ok);
+     return bad;
+ }
++static int nrpn_test(void)                       /* NRPN 0:id + CC6: a track parameter, its minimum + value */
++{
++    int bad = 0; midi_test_reset(); track_t *t = &trk[0], *u = &trk[1];
++    int16_t other = u->p[P_SUS];
++    t->p[P_SUS] = 1;
++    queued(0xB0, 99, 0, 1); queued(0xB0, 98, P_SUS, 1); queued(0xB0, 6, 77, 1);
++    bad += check("NRPN sets a parameter no CC reaches, exactly", t->p[P_SUS] == 77 && u->p[P_SUS] == other);
++    queued(0xB0, 6, 12, 1);
++    bad += check("data entry repeats on the selected NRPN", t->p[P_SUS] == 12);
++    queued(0xB0, 98, P_ED_FLT, 1); queued(0xB0, 6, 0, 1);
++    bad += check("a bipolar parameter starts at its minimum", t->p[P_ED_FLT] == -64);
++    queued(0xB0, 6, 64, 1);
++    bad += check("value 64 is a bipolar parameter's zero", t->p[P_ED_FLT] == 0);
++    queued(0xB0, 98, P_LWAVE, 1); queued(0xB0, 6, 127, 1);
++    bad += check("a value past the range is clamped", t->p[P_LWAVE] == param_desc_of(eng_idx(t->eng_req), P_LWAVE)->max);
++    queued(0xB1, 99, 0, 1); queued(0xB1, 98, P_SUS, 1); queued(0xB1, 6, 33, 1);
++    bad += check("each channel has its own selection and track", u->p[P_SUS] == 33 && t->p[P_SUS] == 12);
++    queued(0xB0, 98, 127, 1); t->p[P_SUS] = 5; queued(0xB0, 6, 99, 1);
++    bad += check("an unknown id does nothing", t->p[P_SUS] == 5 && midi_ch[0].semis == 2);
++    queued(0xB0, 98, P_SUS, 1); queued(0xB0, 101, 0, 1); queued(0xB0, 100, 0, 1); queued(0xB0, 6, 7, 1);
++    bad += check("selecting RPN cancels NRPN data entry", midi_ch[0].semis == 7 && t->p[P_SUS] == 5);
++    queued(0xB0, 99, 0, 1); queued(0xB0, 98, P_SUS, 1); queued(0xB0, 121, 0, 1); queued(0xB0, 6, 9, 1);
++    bad += check("Reset Controllers clears the selection", t->p[P_SUS] == 5 && midi_ch[0].semis == 7);
++    return bad;
++}
+ int main(void)
+ {
+     int bad = controls_test() + sustain_test() + ownership_test() + clock_test(1) + clock_test(2) + clock_arp_and_boundaries() +
+-              arp_ext_stop_test() + usb_burst_test() + route_test() + route_block_test() + route_track_test() + follow_test() + cc_map_test() + learn_test() + pc_test();
++              arp_ext_stop_test() + usb_burst_test() + route_test() + route_block_test() + route_track_test() + follow_test() + cc_map_test() + nrpn_test() + learn_test() + pc_test();
+     printf("%s\n", bad ? "MIDI CONTROL/CLOCK TEST FAILED" : "MIDI control/clock integration tests passed"); return bad != 0;
+ }
