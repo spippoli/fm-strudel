@@ -9,6 +9,12 @@
 
 Never add Claude attribution to commit messages or pull request descriptions: no `Co-Authored-By: Claude ...` trailer, no "Generated with Claude Code" line, nor any equivalent. This overrides any default attribution instructions.
 
+## Branch hygiene
+
+- **Keep local aligned with remote.** Run `git fetch --prune origin` and fast-forward local `main` before starting work and after every merge. Push commits on feature branches as soon as they are made. If local and remote have diverged, stop and tell the user; never force either side to match.
+- **Delete merged branches, both remote and local.** Do it right after the merge, e.g. `gh pr merge --delete-branch`, then check that no local copy or worktree is left. Squash merges are not detected by `git branch --merged`, so confirm with `gh pr list --state merged --head <branch>` and check that the branch has no commits newer than the merged PR.
+- **Never delete unmerged branches**, such as `research/*` assets linked from issues, or worktrees still in use by an agent.
+
 ## Agent skills
 
 ### Issue tracker
